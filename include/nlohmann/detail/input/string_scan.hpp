@@ -41,6 +41,15 @@ NLOHMANN_JSON_NAMESPACE_BEGIN
 namespace detail
 {
 
+// SWAR (SIMD within a register) constants: one byte value repeated in all eight
+// bytes of a 64-bit word, used to test eight input bytes at once
+constexpr std::uint64_t swar_ones = 0x0101010101010101ull;      // 0x01 in every byte
+constexpr std::uint64_t swar_high = 0x8080808080808080ull;      // the high bit of every byte
+constexpr std::uint64_t swar_quote = 0x2222222222222222ull;     // '"'  (0x22) in every byte
+constexpr std::uint64_t swar_backslash = 0x5C5C5C5C5C5C5C5Cull; // '\\' (0x5C) in every byte
+constexpr std::uint64_t swar_del = 0x7F7F7F7F7F7F7F7Full;       // DEL  (0x7F) in every byte
+constexpr std::uint64_t swar_space = 0x2020202020202020ull;     // ' '  (0x20) in every byte
+
 // classify a single byte as needing individual string handling: the closing
 // quote, an escape, a control character, or a non-ASCII (UTF-8)
 // lead/continuation byte. Ordinary bytes (0x20..0x7F except '"' and '\\') are
@@ -54,17 +63,15 @@ inline bool is_string_special(unsigned char c) noexcept
 // is_string_special(); zero if the 8 bytes are all ordinary.
 inline std::uint64_t swar_string_special(std::uint64_t v) noexcept
 {
-    constexpr std::uint64_t ones = 0x0101010101010101ull;
-    constexpr std::uint64_t high = 0x8080808080808080ull;
-    const std::uint64_t quote_diff = v ^ 0x2222222222222222ull;     // zero byte where v has '"'  (0x22)
-    const std::uint64_t backslash_diff = v ^ 0x5C5C5C5C5C5C5C5Cull; // zero byte where v has '\\' (0x5C)
-    // The usual test for a zero byte is (x - ones) & ~x & high. The `& ~x`
-    // only removes bytes from 0x80, and `v & high` flags those anyway, so it
+    const std::uint64_t quote_diff = v ^ swar_quote;         // zero byte where v has '"'  (0x22)
+    const std::uint64_t backslash_diff = v ^ swar_backslash; // zero byte where v has '\\' (0x5C)
+    // The usual test for a zero byte is (x - swar_ones) & ~x & swar_high. The `& ~x`
+    // only removes bytes from 0x80, and `v & swar_high` flags those anyway, so it
     // can be dropped. Clang finds this reduction itself; GCC does not.
-    const std::uint64_t quote_flags = quote_diff - ones;
-    const std::uint64_t backslash_flags = backslash_diff - ones;
-    const std::uint64_t control_flags = v - 0x2020202020202020ull;
-    return (quote_flags | backslash_flags | control_flags | v) & high;
+    const std::uint64_t quote_flags = quote_diff - swar_ones;
+    const std::uint64_t backslash_flags = backslash_diff - swar_ones;
+    const std::uint64_t control_flags = v - swar_space;
+    return (quote_flags | backslash_flags | control_flags | v) & swar_high;
 }
 
 // return the index of the first is_string_special() byte in [data, data+n), or
@@ -96,13 +103,11 @@ JSON_HEDLEY_ALWAYS_INLINE std::size_t find_string_special(const unsigned char* d
 // none; scans 8 bytes at a time (BSON's C-style strings)
 JSON_HEDLEY_ALWAYS_INLINE std::size_t find_zero_byte(const unsigned char* data, std::size_t n) noexcept
 {
-    constexpr std::uint64_t ones = 0x0101010101010101ull;
-    constexpr std::uint64_t high = 0x8080808080808080ull;
     std::size_t i = 0;
     for (; i + 8 <= n; i += 8)
     {
         const std::uint64_t v = read_eight_bytes(data + i);
-        const std::uint64_t zero = (v - ones) & ~v & high;
+        const std::uint64_t zero = (v - swar_ones) & ~v & swar_high;
         if (zero != 0)
         {
             // the lowest flagged byte is the first zero byte (see
@@ -136,21 +141,19 @@ constexpr bool is_ascii_copyable(unsigned char c) noexcept
 // at a time. Used by the serializer's ensure_ascii fast path.
 inline std::size_t find_ascii_copyable_run(const unsigned char* data, std::size_t n) noexcept
 {
-    constexpr std::uint64_t ones = 0x0101010101010101ull;
-    constexpr std::uint64_t high = 0x8080808080808080ull;
     std::size_t i = 0;
     for (; i + 8 <= n; i += 8)
     {
         const std::uint64_t v = read_eight_bytes(data + i);
-        const std::uint64_t quote_diff = v ^ 0x2222222222222222ull;     // zero byte where v has '"'  (0x22)
-        const std::uint64_t backslash_diff = v ^ 0x5C5C5C5C5C5C5C5Cull; // zero byte where v has '\\' (0x5C)
-        const std::uint64_t del_diff = v ^ 0x7F7F7F7F7F7F7F7Full;       // zero byte where v has DEL  (0x7F)
+        const std::uint64_t quote_diff = v ^ swar_quote;         // zero byte where v has '"'  (0x22)
+        const std::uint64_t backslash_diff = v ^ swar_backslash; // zero byte where v has '\\' (0x5C)
+        const std::uint64_t del_diff = v ^ swar_del;             // zero byte where v has DEL  (0x7F)
         // (see swar_string_special(): the bytes from 0x80 are stops anyway)
-        const std::uint64_t quote_flags = quote_diff - ones;
-        const std::uint64_t backslash_flags = backslash_diff - ones;
-        const std::uint64_t del_flags = del_diff - ones;
-        const std::uint64_t control_flags = v - 0x2020202020202020ull;
-        const std::uint64_t stop = (quote_flags | backslash_flags | del_flags | control_flags | v) & high;
+        const std::uint64_t quote_flags = quote_diff - swar_ones;
+        const std::uint64_t backslash_flags = backslash_diff - swar_ones;
+        const std::uint64_t del_flags = del_diff - swar_ones;
+        const std::uint64_t control_flags = v - swar_space;
+        const std::uint64_t stop = (quote_flags | backslash_flags | del_flags | control_flags | v) & swar_high;
         if (stop != 0)
         {
             // the lowest flagged byte is the first one to stop at (see
@@ -236,7 +239,6 @@ inline std::size_t validate_one_utf8(const unsigned char* data, std::size_t avai
 // characters are ordinary characters here. ASCII is skipped 8 bytes at a time.
 inline std::size_t valid_utf8_prefix(const unsigned char* data, std::size_t n) noexcept
 {
-    constexpr std::uint64_t high = 0x8080808080808080ull;
     std::size_t pos = 0;
     while (pos < n)
     {
@@ -244,7 +246,7 @@ inline std::size_t valid_utf8_prefix(const unsigned char* data, std::size_t n) n
         {
             std::uint64_t word = 0;
             std::memcpy(&word, data + pos, sizeof(word));
-            const bool all_ascii = (word & high) == 0;
+            const bool all_ascii = (word & swar_high) == 0;
             if (all_ascii)
             {
                 pos += 8;
@@ -277,7 +279,6 @@ checked 16 bytes at a time where the vector check is available.
 */
 inline bool valid_utf8_string(const unsigned char* data, std::size_t n) noexcept
 {
-    constexpr std::uint64_t high = 0x8080808080808080ull;
     if (n <= 16)
     {
         // two overlapping words cover 8 to 16 bytes, one partial word fewer
@@ -292,7 +293,7 @@ inline bool valid_utf8_string(const unsigned char* data, std::size_t n) noexcept
         {
             std::memcpy(&first, data, n);
         }
-        const bool all_ascii = ((first | last) & high) == 0;
+        const bool all_ascii = ((first | last) & swar_high) == 0;
         if (all_ascii)
         {
             return true;
@@ -471,17 +472,15 @@ JSON_HEDLEY_ALWAYS_INLINE std::size_t scalar_string_bulk_run(const unsigned char
 // bytes are *not* stops here - the whole run is handed to simdutf), or n.
 inline std::size_t find_string_delimiter(const unsigned char* data, std::size_t n) noexcept
 {
-    constexpr std::uint64_t ones = 0x0101010101010101ull;
-    constexpr std::uint64_t high = 0x8080808080808080ull;
     std::size_t i = 0;
     for (; i + 8 <= n; i += 8)
     {
         const std::uint64_t v = read_eight_bytes(data + i);
-        const std::uint64_t quote_diff = v ^ 0x2222222222222222ull;
-        const std::uint64_t backslash_diff = v ^ 0x5C5C5C5C5C5C5C5Cull;
-        const std::uint64_t quote_flags = (quote_diff - ones) & ~quote_diff & high;
-        const std::uint64_t backslash_flags = (backslash_diff - ones) & ~backslash_diff & high;
-        const std::uint64_t control_flags = (v - 0x2020202020202020ull) & ~v & high;
+        const std::uint64_t quote_diff = v ^ swar_quote;
+        const std::uint64_t backslash_diff = v ^ swar_backslash;
+        const std::uint64_t quote_flags = (quote_diff - swar_ones) & ~quote_diff & swar_high;
+        const std::uint64_t backslash_flags = (backslash_diff - swar_ones) & ~backslash_diff & swar_high;
+        const std::uint64_t control_flags = (v - swar_space) & ~v & swar_high;
         const std::uint64_t hit = quote_flags | backslash_flags | control_flags;
         if (hit != 0)
         {
