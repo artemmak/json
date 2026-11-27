@@ -171,6 +171,18 @@ inline std::size_t find_ascii_copyable_run(const unsigned char* data, std::size_
     return n;
 }
 
+// whether lo <= c <= hi
+constexpr bool in_byte_range(unsigned char c, unsigned char lo, unsigned char hi) noexcept
+{
+    return c >= lo && c <= hi;
+}
+
+// whether c is a UTF-8 continuation byte (10xxxxxx)
+constexpr bool is_utf8_continuation(unsigned char c) noexcept
+{
+    return in_byte_range(c, 0x80, 0xBF);
+}
+
 // Validate one UTF-8 sequence at the front of [data, data+avail). Returns its
 // length (2..4) only when the bytes form a *well-formed* sequence using exactly
 // the same ranges as scan_string()'s per-byte switch, so the bulk path accepts
@@ -181,51 +193,51 @@ inline std::size_t find_ascii_copyable_run(const unsigned char* data, std::size_
 inline std::size_t validate_one_utf8(const unsigned char* data, std::size_t avail) noexcept
 {
     const unsigned char c0 = data[0];
-    if (c0 >= 0xC2 && c0 <= 0xDF)  // U+0080..U+07FF
+    if (in_byte_range(c0, 0xC2, 0xDF))  // U+0080..U+07FF
     {
-        if (avail >= 2 && data[1] >= 0x80 && data[1] <= 0xBF)
+        if (avail >= 2 && is_utf8_continuation(data[1]))
         {
             return 2;
         }
     }
     else if (c0 == 0xE0)  // U+0800..U+0FFF
     {
-        if (avail >= 3 && data[1] >= 0xA0 && data[1] <= 0xBF && data[2] >= 0x80 && data[2] <= 0xBF)
+        if (avail >= 3 && in_byte_range(data[1], 0xA0, 0xBF) && is_utf8_continuation(data[2]))
         {
             return 3;
         }
     }
-    else if ((c0 >= 0xE1 && c0 <= 0xEC) || c0 == 0xEE || c0 == 0xEF)  // U+1000..U+CFFF, U+E000..U+FFFF
+    else if (in_byte_range(c0, 0xE1, 0xEC) || c0 == 0xEE || c0 == 0xEF)  // U+1000..U+CFFF, U+E000..U+FFFF
     {
-        if (avail >= 3 && data[1] >= 0x80 && data[1] <= 0xBF && data[2] >= 0x80 && data[2] <= 0xBF)
+        if (avail >= 3 && is_utf8_continuation(data[1]) && is_utf8_continuation(data[2]))
         {
             return 3;
         }
     }
     else if (c0 == 0xED)  // U+D000..U+D7FF (excludes surrogates)
     {
-        if (avail >= 3 && data[1] >= 0x80 && data[1] <= 0x9F && data[2] >= 0x80 && data[2] <= 0xBF)
+        if (avail >= 3 && in_byte_range(data[1], 0x80, 0x9F) && is_utf8_continuation(data[2]))
         {
             return 3;
         }
     }
     else if (c0 == 0xF0)  // U+10000..U+3FFFF
     {
-        if (avail >= 4 && data[1] >= 0x90 && data[1] <= 0xBF && data[2] >= 0x80 && data[2] <= 0xBF && data[3] >= 0x80 && data[3] <= 0xBF)
+        if (avail >= 4 && in_byte_range(data[1], 0x90, 0xBF) && is_utf8_continuation(data[2]) && is_utf8_continuation(data[3]))
         {
             return 4;
         }
     }
-    else if (c0 >= 0xF1 && c0 <= 0xF3)  // U+40000..U+FFFFF
+    else if (in_byte_range(c0, 0xF1, 0xF3))  // U+40000..U+FFFFF
     {
-        if (avail >= 4 && data[1] >= 0x80 && data[1] <= 0xBF && data[2] >= 0x80 && data[2] <= 0xBF && data[3] >= 0x80 && data[3] <= 0xBF)
+        if (avail >= 4 && is_utf8_continuation(data[1]) && is_utf8_continuation(data[2]) && is_utf8_continuation(data[3]))
         {
             return 4;
         }
     }
     else if (c0 == 0xF4)  // U+100000..U+10FFFF
     {
-        if (avail >= 4 && data[1] >= 0x80 && data[1] <= 0x8F && data[2] >= 0x80 && data[2] <= 0xBF && data[3] >= 0x80 && data[3] <= 0xBF)
+        if (avail >= 4 && in_byte_range(data[1], 0x80, 0x8F) && is_utf8_continuation(data[2]) && is_utf8_continuation(data[3]))
         {
             return 4;
         }
