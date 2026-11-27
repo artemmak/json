@@ -56,12 +56,12 @@ inline std::uint64_t swar_string_special(std::uint64_t v) noexcept
 {
     constexpr std::uint64_t ones = 0x0101010101010101ull;
     constexpr std::uint64_t high = 0x8080808080808080ull;
-    const std::uint64_t q = v ^ 0x2222222222222222ull; // '"'  (0x22)
-    const std::uint64_t b = v ^ 0x5C5C5C5C5C5C5C5Cull; // '\\' (0x5C)
+    const std::uint64_t quote_diff = v ^ 0x2222222222222222ull;     // zero byte where v has '"'  (0x22)
+    const std::uint64_t backslash_diff = v ^ 0x5C5C5C5C5C5C5C5Cull; // zero byte where v has '\\' (0x5C)
     // The usual test for a zero byte is (x - ones) & ~x & high. The `& ~x`
     // only removes bytes from 0x80, and `v & high` flags those anyway, so it
     // can be dropped. Clang finds this reduction itself; GCC does not.
-    return ((q - ones) | (b - ones) | (v - 0x2020202020202020ull) | v) & high;
+    return ((quote_diff - ones) | (backslash_diff - ones) | (v - 0x2020202020202020ull) | v) & high;
 }
 
 // return the index of the first is_string_special() byte in [data, data+n), or
@@ -139,11 +139,11 @@ inline std::size_t find_ascii_copyable_run(const unsigned char* data, std::size_
     for (; i + 8 <= n; i += 8)
     {
         const std::uint64_t v = read_eight_bytes(data + i);
-        const std::uint64_t q = v ^ 0x2222222222222222ull; // '"'  (0x22)
-        const std::uint64_t b = v ^ 0x5C5C5C5C5C5C5C5Cull; // '\\' (0x5C)
-        const std::uint64_t d = v ^ 0x7F7F7F7F7F7F7F7Full; // DEL  (0x7F)
+        const std::uint64_t quote_diff = v ^ 0x2222222222222222ull;     // zero byte where v has '"'  (0x22)
+        const std::uint64_t backslash_diff = v ^ 0x5C5C5C5C5C5C5C5Cull; // zero byte where v has '\\' (0x5C)
+        const std::uint64_t del_diff = v ^ 0x7F7F7F7F7F7F7F7Full;       // zero byte where v has DEL  (0x7F)
         // (see swar_string_special(): the bytes from 0x80 are stops anyway)
-        const std::uint64_t stop = ((q - ones) | (b - ones) | (d - ones) | (v - 0x2020202020202020ull) | v) & high;
+        const std::uint64_t stop = ((quote_diff - ones) | (backslash_diff - ones) | (del_diff - ones) | (v - 0x2020202020202020ull) | v) & high;
         if (stop != 0)
         {
             // the lowest flagged byte is the first one to stop at (see
@@ -250,12 +250,12 @@ inline std::size_t valid_utf8_prefix(const unsigned char* data, std::size_t n) n
             continue;
         }
 
-        const std::size_t seq = validate_one_utf8(data + pos, n - pos);
-        if (seq == 0)
+        const std::size_t sequence_length = validate_one_utf8(data + pos, n - pos);
+        if (sequence_length == 0)
         {
             break; // ill-formed or truncated
         }
-        pos += seq;
+        pos += sequence_length;
     }
     return pos;
 }
@@ -352,12 +352,12 @@ inline const unsigned char* scan_string_finish(const unsigned char* p, const uns
             ++p;
             continue;
         }
-        const std::size_t n = validate_one_utf8(p, static_cast<std::size_t>(e - p));
-        if (n == 0)
+        const std::size_t sequence_length = validate_one_utf8(p, static_cast<std::size_t>(e - p));
+        if (sequence_length == 0)
         {
             return p;
         }
-        p += n;
+        p += sequence_length;
     }
     return p;
 }
@@ -444,12 +444,12 @@ JSON_HEDLEY_ALWAYS_INLINE std::size_t scalar_string_bulk_run(const unsigned char
         // by sequence without searching for the next special byte in between
         do
         {
-            const std::size_t seq = validate_one_utf8(p, static_cast<std::size_t>(e - p));
-            if (seq == 0)
+            const std::size_t sequence_length = validate_one_utf8(p, static_cast<std::size_t>(e - p));
+            if (sequence_length == 0)
             {
                 return static_cast<std::size_t>(p - data); // ill-formed or truncated: let the byte path diagnose it
             }
-            p += seq;
+            p += sequence_length;
         }
         while (p != e && *p >= 0x80u);
 #endif
@@ -468,10 +468,10 @@ inline std::size_t find_string_delimiter(const unsigned char* data, std::size_t 
     for (; i + 8 <= n; i += 8)
     {
         const std::uint64_t v = read_eight_bytes(data + i);
-        const std::uint64_t q = v ^ 0x2222222222222222ull;
-        const std::uint64_t b = v ^ 0x5C5C5C5C5C5C5C5Cull;
-        const std::uint64_t hit = ((q - ones) & ~q & high)
-                                  | ((b - ones) & ~b & high)
+        const std::uint64_t quote_diff = v ^ 0x2222222222222222ull;
+        const std::uint64_t backslash_diff = v ^ 0x5C5C5C5C5C5C5C5Cull;
+        const std::uint64_t hit = ((quote_diff - ones) & ~quote_diff & high)
+                                  | ((backslash_diff - ones) & ~backslash_diff & high)
                                   | ((v - 0x2020202020202020ull) & ~v & high);
         if (hit != 0)
         {
