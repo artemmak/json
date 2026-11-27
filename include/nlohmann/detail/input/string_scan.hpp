@@ -61,7 +61,10 @@ inline std::uint64_t swar_string_special(std::uint64_t v) noexcept
     // The usual test for a zero byte is (x - ones) & ~x & high. The `& ~x`
     // only removes bytes from 0x80, and `v & high` flags those anyway, so it
     // can be dropped. Clang finds this reduction itself; GCC does not.
-    return ((quote_diff - ones) | (backslash_diff - ones) | (v - 0x2020202020202020ull) | v) & high;
+    const std::uint64_t quote_flags = quote_diff - ones;
+    const std::uint64_t backslash_flags = backslash_diff - ones;
+    const std::uint64_t control_flags = v - 0x2020202020202020ull;
+    return (quote_flags | backslash_flags | control_flags | v) & high;
 }
 
 // return the index of the first is_string_special() byte in [data, data+n), or
@@ -143,7 +146,11 @@ inline std::size_t find_ascii_copyable_run(const unsigned char* data, std::size_
         const std::uint64_t backslash_diff = v ^ 0x5C5C5C5C5C5C5C5Cull; // zero byte where v has '\\' (0x5C)
         const std::uint64_t del_diff = v ^ 0x7F7F7F7F7F7F7F7Full;       // zero byte where v has DEL  (0x7F)
         // (see swar_string_special(): the bytes from 0x80 are stops anyway)
-        const std::uint64_t stop = ((quote_diff - ones) | (backslash_diff - ones) | (del_diff - ones) | (v - 0x2020202020202020ull) | v) & high;
+        const std::uint64_t quote_flags = quote_diff - ones;
+        const std::uint64_t backslash_flags = backslash_diff - ones;
+        const std::uint64_t del_flags = del_diff - ones;
+        const std::uint64_t control_flags = v - 0x2020202020202020ull;
+        const std::uint64_t stop = (quote_flags | backslash_flags | del_flags | control_flags | v) & high;
         if (stop != 0)
         {
             // the lowest flagged byte is the first one to stop at (see
@@ -237,7 +244,8 @@ inline std::size_t valid_utf8_prefix(const unsigned char* data, std::size_t n) n
         {
             std::uint64_t word = 0;
             std::memcpy(&word, data + pos, sizeof(word));
-            if ((word & high) == 0)
+            const bool all_ascii = (word & high) == 0;
+            if (all_ascii)
             {
                 pos += 8;
                 continue;
@@ -284,7 +292,8 @@ inline bool valid_utf8_string(const unsigned char* data, std::size_t n) noexcept
         {
             std::memcpy(&first, data, n);
         }
-        if (((first | last) & high) == 0)
+        const bool all_ascii = ((first | last) & high) == 0;
+        if (all_ascii)
         {
             return true;
         }
@@ -470,9 +479,10 @@ inline std::size_t find_string_delimiter(const unsigned char* data, std::size_t 
         const std::uint64_t v = read_eight_bytes(data + i);
         const std::uint64_t quote_diff = v ^ 0x2222222222222222ull;
         const std::uint64_t backslash_diff = v ^ 0x5C5C5C5C5C5C5C5Cull;
-        const std::uint64_t hit = ((quote_diff - ones) & ~quote_diff & high)
-                                  | ((backslash_diff - ones) & ~backslash_diff & high)
-                                  | ((v - 0x2020202020202020ull) & ~v & high);
+        const std::uint64_t quote_flags = (quote_diff - ones) & ~quote_diff & high;
+        const std::uint64_t backslash_flags = (backslash_diff - ones) & ~backslash_diff & high;
+        const std::uint64_t control_flags = (v - 0x2020202020202020ull) & ~v & high;
+        const std::uint64_t hit = quote_flags | backslash_flags | control_flags;
         if (hit != 0)
         {
             // the lowest flagged byte is the first delimiter (see find_string_special())
@@ -584,7 +594,8 @@ inline int hex_codepoint(const unsigned char* data) noexcept
     const std::uint8_t d3 = hex_digit_table[data[3]];
     // every valid digit is <= 0xF; the combined OR only exceeds it if at
     // least one of the four bytes was not a hex digit (looked up as 0xFF)
-    if ((d0 | d1 | d2 | d3) > 0x0F)
+    const bool has_invalid_digit = (d0 | d1 | d2 | d3) > 0x0F;
+    if (has_invalid_digit)
     {
         return -1;
     }
