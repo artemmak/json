@@ -1,0 +1,6 @@
+file: include/nlohmann/detail/input/string_scan.hpp
+lines:    176/176 = 100.0%
+branches: 568/986 = 57.6%
+functions:11/11 = 100.0%
+uncovered lines: []
+uncovered functions: []

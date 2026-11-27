@@ -1,0 +1,4 @@
+file: include/nlohmann/detail/input/string_scan.hpp
+lines:    0/182 = 0.0%
+branches: 0/292 = 0.0%
+functions:0/17 = 0.0%

@@ -1,0 +1,7 @@
+file: include/nlohmann/detail/input/string_scan.hpp
+lines:    170/176 = 96.6%
+branches: 457/930 = 49.1%
+functions:11/11 = 100.0%
+lines with untaken branches: [72, 75, 82, 84, 99, 103, 110, 112, 278, 283, 293, 301, 304, 308, 387, 390, 400, 403, 423, 430, 533, 536, 539]
+uncovered lines: [117, 280, 281, 308, 310, 311]
+uncovered functions: []

@@ -1,0 +1,596 @@
+        -:    1: //     __ _____ _____ _____
+        -:    2: //  __|  |   __|     |   | |  JSON for Modern C++
+        -:    3: // |  |  |__   |  |  | | | |  version 3.12.0
+        -:    4: // |_____|_____|_____|_|___|  https://github.com/nlohmann/json
+        -:    5: //
+        -:    6: // SPDX-FileCopyrightText: 2013-2026 Niels Lohmann <https://nlohmann.me>
+        -:    7: // SPDX-License-Identifier: MIT
+        -:    8: 
+        -:    9: #pragma once
+        -:   10: 
+        -:   11: #include <array> // array
+        -:   12: #include <cstddef> // size_t
+        -:   13: #include <cstdint> // uint64_t, uint8_t
+        -:   14: #include <cstring> // memcpy
+        -:   15: 
+        -:   16: #include <nlohmann/detail/bit_ops.hpp>
+        -:   17: #include <nlohmann/detail/input/simd_scan.hpp>
+        -:   18: #include <nlohmann/detail/macro_scope.hpp>
+        -:   19: 
+        -:   20: // Optional SIMD backend for bulk UTF-8 validation. This is an opt-in external
+        -:   21: // dependency: nlohmann/json itself stays header-only and the C++11 scalar
+        -:   22: // validator below is always available; defining JSON_USE_SIMDUTF additionally
+        -:   23: // requires the simdutf headers on the include path and linking the simdutf
+        -:   24: // library. See string_bulk_run().
+        -:   25: //
+        -:   26: // simdutf.h itself requires C++17 - it rejects older standards with an #error -
+        -:   27: // so the backend is only compiled in from C++17 on. Below that the macro has no
+        -:   28: // effect and the scalar validator is used; it accepts and rejects exactly the
+        -:   29: // same input, so only throughput differs. macro_scope.hpp is included above to
+        -:   30: // have JSON_HAS_CPP_17 available for this test.
+        -:   31: #if defined(JSON_USE_SIMDUTF) && defined(JSON_HAS_CPP_17)
+        -:   32:     #include <simdutf.h>
+        -:   33: #endif
+        -:   34: 
+        -:   35: // This file contains the byte-level string-scanning helpers used by the lexer's
+        -:   36: // contiguous fast path. They operate purely on raw bytes (no dependency on the
+        -:   37: // lexer's template parameters) so they are free functions, keeping the lexer
+        -:   38: // itself focused on the state machine; see lexer::get_after_string_run().
+        -:   39: 
+        -:   40: NLOHMANN_JSON_NAMESPACE_BEGIN
+        -:   41: namespace detail
+        -:   42: {
+        -:   43: 
+        -:   44: // classify a single byte as needing individual string handling: the closing
+        -:   45: // quote, an escape, a control character, or a non-ASCII (UTF-8)
+        -:   46: // lead/continuation byte. Ordinary bytes (0x20..0x7F except '"' and '\\') are
+        -:   47: // copied verbatim, which the bulk scanner does 8 bytes at a time.
+   157101:   48: inline bool is_string_special(unsigned char c) noexcept
+        -:   49: {
+   157101:   50:     return c == '\"' || c == '\\' || c < 0x20u || c >= 0x80u;
+        -:   51: }
+        -:   52: 
+        -:   53: // SWAR helper: return a word whose high bit is set in every byte of @a v that
+        -:   54: // is_string_special(); zero if the 8 bytes are all ordinary.
+   125239:   55: inline std::uint64_t swar_string_special(std::uint64_t v) noexcept
+        -:   56: {
+   125239:   57:     constexpr std::uint64_t ones = 0x0101010101010101ull;
+   125239:   58:     constexpr std::uint64_t high = 0x8080808080808080ull;
+   125239:   59:     const std::uint64_t q = v ^ 0x2222222222222222ull; // '"'  (0x22)
+   125239:   60:     const std::uint64_t b = v ^ 0x5C5C5C5C5C5C5C5Cull; // '\\' (0x5C)
+        -:   61:     // The usual test for a zero byte is (x - ones) & ~x & high. The `& ~x`
+        -:   62:     // only removes bytes from 0x80, and `v & high` flags those anyway, so it
+        -:   63:     // can be dropped. Clang finds this reduction itself; GCC does not.
+   125239:   64:     return ((q - ones) | (b - ones) | (v - 0x2020202020202020ull) | v) & high;
+        -:   65: }
+        -:   66: 
+        -:   67: // return the index of the first is_string_special() byte in [data, data+n), or
+        -:   68: // n if every byte is ordinary; scans 8 bytes at a time
+        -:   69: JSON_HEDLEY_ALWAYS_INLINE std::size_t find_string_special(const unsigned char* data, std::size_t n) noexcept
+        -:   70: {
+    37117:   71:     std::size_t i = 0;
+    45493:   72:     for (; i + 8 <= n; i += 8)
+        -:   73:     {
+    69820:   74:         const std::uint64_t special = swar_string_special(read_eight_bytes(data + i));
+    34910:   75:         if (special != 0)
+        -:   76:         {
+        -:   77:             // the lowest flagged byte is the first special one: the borrows of
+        -:   78:             // the subtractions can only flag bytes above a true hit
+    26534:   79:             return i + (static_cast<std::size_t>(count_trailing_zeros(special)) / 8);
+        -:   80:         }
+        -:   81:     }
+    28023:   82:     for (; i < n; ++i)
+        -:   83:     {
+    23641:   84:         if (is_string_special(data[i]))
+        -:   85:         {
+     6201:   86:             return i;
+        -:   87:         }
+        -:   88:     }
+     4382:   89:     return n;
+        -:   90: }
+        -:   91: 
+        -:   92: // return the index of the first 0x00 byte in [data, data+n), or n if there is
+        -:   93: // none; scans 8 bytes at a time (BSON's C-style strings)
+        -:   94: JSON_HEDLEY_ALWAYS_INLINE std::size_t find_zero_byte(const unsigned char* data, std::size_t n) noexcept
+        -:   95: {
+    30042:   96:     constexpr std::uint64_t ones = 0x0101010101010101ull;
+    30042:   97:     constexpr std::uint64_t high = 0x8080808080808080ull;
+    30042:   98:     std::size_t i = 0;
+   139726:   99:     for (; i + 8 <= n; i += 8)
+        -:  100:     {
+   119404:  101:         const std::uint64_t v = read_eight_bytes(data + i);
+   119404:  102:         const std::uint64_t zero = (v - ones) & ~v & high;
+   119404:  103:         if (zero != 0)
+        -:  104:         {
+        -:  105:             // the lowest flagged byte is the first zero byte (see
+        -:  106:             // find_string_special())
+     9720:  107:             return i + (static_cast<std::size_t>(count_trailing_zeros(zero)) / 8);
+        -:  108:         }
+        -:  109:     }
+    88614:  110:     for (; i < n; ++i)
+        -:  111:     {
+    68893:  112:         if (data[i] == 0x00)
+        -:  113:         {
+      601:  114:             return i;
+        -:  115:         }
+        -:  116:     }
+    19721:  117:     return n;
+        -:  118: }
+        -:  119: 
+        -:  120: // classify a byte as one the serializer must NOT copy verbatim when
+        -:  121: // ensure_ascii is requested: the closing quote, an escape, a control character
+        -:  122: // (< 0x20), DEL (0x7F), or any non-ASCII byte (>= 0x80). Everything else -
+        -:  123: // printable ASCII except '"' and '\\' - is emitted unchanged. Note this differs
+        -:  124: // from is_string_special() only in that 0x7F is also a stop (it is escaped as
+        -:  125: // \u007f under ensure_ascii).
+   135589:  126: constexpr bool is_ascii_copyable(unsigned char c) noexcept
+        -:  127: {
+   135589:  128:     return c >= 0x20u && c < 0x7Fu && c != '"' && c != '\\';
+        -:  129: }
+        -:  130: 
+        -:  131: // return the index of the first byte in [data, data+n) that is NOT
+        -:  132: // is_ascii_copyable(), or n if every byte can be copied verbatim; scans 8 bytes
+        -:  133: // at a time. Used by the serializer's ensure_ascii fast path.
+    30046:  134: inline std::size_t find_ascii_copyable_run(const unsigned char* data, std::size_t n) noexcept
+        -:  135: {
+    30046:  136:     constexpr std::uint64_t ones = 0x0101010101010101ull;
+    30046:  137:     constexpr std::uint64_t high = 0x8080808080808080ull;
+    30046:  138:     std::size_t i = 0;
+    37828:  139:     for (; i + 8 <= n; i += 8)
+        -:  140:     {
+    34255:  141:         const std::uint64_t v = read_eight_bytes(data + i);
+    34255:  142:         const std::uint64_t q = v ^ 0x2222222222222222ull; // '"'  (0x22)
+    34255:  143:         const std::uint64_t b = v ^ 0x5C5C5C5C5C5C5C5Cull; // '\\' (0x5C)
+    34255:  144:         const std::uint64_t d = v ^ 0x7F7F7F7F7F7F7F7Full; // DEL  (0x7F)
+        -:  145:         // (see swar_string_special(): the bytes from 0x80 are stops anyway)
+    34255:  146:         const std::uint64_t stop = ((q - ones) | (b - ones) | (d - ones) | (v - 0x2020202020202020ull) | v) & high;
+    34255:  147:         if (stop != 0)
+        -:  148:         {
+        -:  149:             // the lowest flagged byte is the first one to stop at (see
+        -:  150:             // find_string_special())
+    26473:  151:             return i + (static_cast<std::size_t>(count_trailing_zeros(stop)) / 8);
+        -:  152:         }
+        -:  153:     }
+     9062:  154:     for (; i < n; ++i)
+        -:  155:     {
+     7437:  156:         if (!is_ascii_copyable(data[i]))
+        -:  157:         {
+     1948:  158:             return i;
+        -:  159:         }
+        -:  160:     }
+     1625:  161:     return n;
+        -:  162: }
+        -:  163: 
+        -:  164: // Validate one UTF-8 sequence at the front of [data, data+avail). Returns its
+        -:  165: // length (2..4) only when the bytes form a *well-formed* sequence using exactly
+        -:  166: // the same ranges as scan_string()'s per-byte switch, so the bulk path accepts
+        -:  167: // precisely what the byte path accepts. Returns 0 for anything that is invalid,
+        -:  168: // incomplete, or that the byte path must diagnose (the caller then defers to
+        -:  169: // that path, keeping error messages unchanged). Lead bytes < 0x80 are handled
+        -:  170: // by the caller and never passed here.
+   116918:  171: inline std::size_t validate_one_utf8(const unsigned char* data, std::size_t avail) noexcept
+        -:  172: {
+   116918:  173:     const unsigned char c0 = data[0];
+   116918:  174:     if (c0 >= 0xC2 && c0 <= 0xDF)  // U+0080..U+07FF
+        -:  175:     {
+    18748:  176:         if (avail >= 2 && data[1] >= 0x80 && data[1] <= 0xBF)
+        -:  177:         {
+     3490:  178:             return 2;
+        -:  179:         }
+        -:  180:     }
+    98170:  181:     else if (c0 == 0xE0)  // U+0800..U+0FFF
+        -:  182:     {
+     4491:  183:         if (avail >= 3 && data[1] >= 0xA0 && data[1] <= 0xBF && data[2] >= 0x80 && data[2] <= 0xBF)
+        -:  184:         {
+       35:  185:             return 3;
+        -:  186:         }
+        -:  187:     }
+    93679:  188:     else if ((c0 >= 0xE1 && c0 <= 0xEC) || c0 == 0xEE || c0 == 0xEF)  // U+1000..U+CFFF, U+E000..U+FFFF
+        -:  189:     {
+    13390:  190:         if (avail >= 3 && data[1] >= 0x80 && data[1] <= 0xBF && data[2] >= 0x80 && data[2] <= 0xBF)
+        -:  191:         {
+      532:  192:             return 3;
+        -:  193:         }
+        -:  194:     }
+    80289:  195:     else if (c0 == 0xED)  // U+D000..U+D7FF (excludes surrogates)
+        -:  196:     {
+     4760:  197:         if (avail >= 3 && data[1] >= 0x80 && data[1] <= 0x9F && data[2] >= 0x80 && data[2] <= 0xBF)
+        -:  198:         {
+      135:  199:             return 3;
+        -:  200:         }
+        -:  201:     }
+    75529:  202:     else if (c0 == 0xF0)  // U+10000..U+3FFFF
+        -:  203:     {
+     4738:  204:         if (avail >= 4 && data[1] >= 0x90 && data[1] <= 0xBF && data[2] >= 0x80 && data[2] <= 0xBF && data[3] >= 0x80 && data[3] <= 0xBF)
+        -:  205:         {
+       53:  206:             return 4;
+        -:  207:         }
+        -:  208:     }
+    70791:  209:     else if (c0 >= 0xF1 && c0 <= 0xF3)  // U+40000..U+FFFFF
+        -:  210:     {
+     1142:  211:         if (avail >= 4 && data[1] >= 0x80 && data[1] <= 0xBF && data[2] >= 0x80 && data[2] <= 0xBF && data[3] >= 0x80 && data[3] <= 0xBF)
+        -:  212:         {
+        4:  213:             return 4;
+        -:  214:         }
+        -:  215:     }
+    69649:  216:     else if (c0 == 0xF4)  // U+100000..U+10FFFF
+        -:  217:     {
+     4814:  218:         if (avail >= 4 && data[1] >= 0x80 && data[1] <= 0x8F && data[2] >= 0x80 && data[2] <= 0xBF && data[3] >= 0x80 && data[3] <= 0xBF)
+        -:  219:         {
+       15:  220:             return 4;
+        -:  221:         }
+        -:  222:     }
+   112654:  223:     return 0; // invalid, incomplete, or must be diagnosed by the byte path
+        -:  224: }
+        -:  225: 
+        -:  226: // Return the length of the longest prefix of [data, data+n) that consists of
+        -:  227: // ASCII characters and complete well-formed UTF-8 sequences; n if all of it is
+        -:  228: // valid UTF-8. Unlike scalar_string_bulk_run(), quotes, escapes, and control
+        -:  229: // characters are ordinary characters here. ASCII is skipped 8 bytes at a time.
+    58705:  230: inline std::size_t valid_utf8_prefix(const unsigned char* data, std::size_t n) noexcept
+        -:  231: {
+    58705:  232:     constexpr std::uint64_t high = 0x8080808080808080ull;
+    58705:  233:     std::size_t pos = 0;
+   164115:  234:     while (pos < n)
+        -:  235:     {
+   161302:  236:         if (pos + 8 <= n)
+        -:  237:         {
+   143849:  238:             std::uint64_t word = 0;
+   143849:  239:             std::memcpy(&word, data + pos, sizeof(word));
+   143849:  240:             if ((word & high) == 0)
+        -:  241:             {
+    14928:  242:                 pos += 8;
+    14928:  243:                 continue;
+        -:  244:             }
+        -:  245:         }
+        -:  246: 
+   146374:  247:         if (data[pos] < 0x80u)
+        -:  248:         {
+    88292:  249:             ++pos;
+    88292:  250:             continue;
+        -:  251:         }
+        -:  252: 
+    58082:  253:         const std::size_t seq = validate_one_utf8(data + pos, n - pos);
+    58082:  254:         if (seq == 0)
+        -:  255:         {
+    55892:  256:             break; // ill-formed or truncated
+        -:  257:         }
+     2190:  258:         pos += seq;
+        -:  259:     }
+    58705:  260:     return pos;
+        -:  261: }
+        -:  262: 
+        -:  263: /*!
+        -:  264: @brief whether [data, data+n) is valid UTF-8, for checking whole strings
+        -:  265: 
+        -:  266: The same answer as valid_utf8_prefix(data, n) == n. Short ASCII strings, the
+        -:  267: most common keys and values, are decided in one test, and long strings are
+        -:  268: checked 16 bytes at a time where the vector check is available.
+        -:  269: */
+    30259:  270: inline bool valid_utf8_string(const unsigned char* data, std::size_t n) noexcept
+        -:  271: {
+    30259:  272:     constexpr std::uint64_t high = 0x8080808080808080ull;
+    30259:  273:     if (n <= 16)
+        -:  274:     {
+        -:  275:         // two overlapping words cover 8 to 16 bytes, one partial word fewer
+     5629:  276:         std::uint64_t first = 0;
+     5629:  277:         std::uint64_t last = 0;
+     5629:  278:         if (n >= 8)
+        -:  279:         {
+     2899:  280:             std::memcpy(&first, data, sizeof(first));
+     2899:  281:             std::memcpy(&last, data + n - 8, sizeof(last));
+        -:  282:         }
+     2730:  283:         else if (n != 0)
+        -:  284:         {
+     2411:  285:             std::memcpy(&first, data, n);
+        -:  286:         }
+     5629:  287:         if (((first | last) & high) == 0)
+        -:  288:         {
+     1582:  289:             return true;
+        -:  290:         }
+        -:  291:     }
+        -:  292: #if JSON_SCAN_VECTOR_UTF8
+    24630:  293:     else if (n >= 32
+        -:  294: #if JSON_SCAN_SSSE3_DISPATCH
+        -:  295:              && cpu_has_ssse3()
+        -:  296: #endif
+        -:  297:             )
+        -:  298:     {
+    19683:  299:         const unsigned char* block = vector_utf8_valid_blocks(data, data + n);
+        -:  300:         // the rest from the start of a sequence that may be cut at block
+    19685:  301:         for (int i = 1; i <= 3 && block - i >= data; ++i)
+        -:  302:         {
+     2381:  303:             const unsigned char c = block[-i];
+     2381:  304:             if (c < 0x80)
+        -:  305:             {
+     2244:  306:                 break;
+        -:  307:             }
+      137:  308:             if (c >= 0xC0)
+        -:  309:             {
+      135:  310:                 block -= i;
+      135:  311:                 break;
+        -:  312:             }
+        -:  313:         }
+    19683:  314:         const auto checked = static_cast<std::size_t>(block - data);
+    19683:  315:         return checked + valid_utf8_prefix(block, n - checked) == n;
+        -:  316:     }
+        -:  317: #endif
+     8994:  318:     return valid_utf8_prefix(data, n) == n;
+        -:  319: }
+        -:  320: 
+        -:  321: #if JSON_SCAN_VECTOR_UTF8
+        -:  322: /// the end of scan_string_vector from block, where the vector loop stopped
+        -:  323: /// (ill-formed UTF-8, or fewer than 16 bytes left): one byte or sequence at a
+        -:  324: /// time, from the start of a sequence that crosses into the block
+    45402:  325: inline const unsigned char* scan_string_finish(const unsigned char* p, const unsigned char* block, const unsigned char* e) noexcept
+        -:  326: {
+    45416:  327:     for (int i = 1; i <= 3 && block - i >= p; ++i)
+        -:  328:     {
+       44:  329:         const unsigned char c = block[-i];
+       44:  330:         if (c < 0x80)
+        -:  331:         {
+       14:  332:             break;
+        -:  333:         }
+       30:  334:         if (c >= 0xC0)
+        -:  335:         {
+       16:  336:             const int len = 2 + static_cast<int>(c >= 0xE0) + static_cast<int>(c >= 0xF0);
+       16:  337:             if (len > i)
+        -:  338:             {
+        4:  339:                 block -= i;
+        -:  340:             }
+       16:  341:             break;
+        -:  342:         }
+        -:  343:     }
+    47693:  344:     for (p = block; p != e;)
+        -:  345:     {
+    47637:  346:         if (*p < 0x80)
+        -:  347:         {
+      835:  348:             if (is_string_special(*p))
+        -:  349:             {
+       53:  350:                 return p;
+        -:  351:             }
+      782:  352:             ++p;
+      782:  353:             continue;
+        -:  354:         }
+    46802:  355:         const std::size_t n = validate_one_utf8(p, static_cast<std::size_t>(e - p));
+    46802:  356:         if (n == 0)
+        -:  357:         {
+    45293:  358:             return p;
+        -:  359:         }
+     1509:  360:         p += n;
+        -:  361:     }
+       56:  362:     return p;
+        -:  363: }
+        -:  364: 
+        -:  365: /// the rest of a string from p (a character boundary), with the vector UTF-8
+        -:  366: /// check and the scalar check for the end of the block where it stopped
+    45644:  367: inline const unsigned char* scan_string_vector(const unsigned char* p, const unsigned char* e) noexcept
+        -:  368: {
+    45644:  369:     const unsigned char* block = p;
+    45644:  370:     if (vector_utf8_run(p, e, block))
+        -:  371:     {
+      242:  372:         return block;
+        -:  373:     }
+    45402:  374:     return scan_string_finish(p, block, e);
+        -:  375: }
+        -:  376: #endif
+        -:  377: 
+        -:  378: #if JSON_SCAN_VECTOR
+        -:  379: /// the end of the run of plain string characters at @a p: the first quote,
+        -:  380: /// backslash, control character, or non-ASCII byte, or @a e. The first words
+        -:  381: /// are checked with SWAR (one; four with NEON, where the vector mask costs
+        -:  382: /// more), as most keys and short values end there; longer runs continue 16
+        -:  383: /// bytes at a time.
+        -:  384: JSON_HEDLEY_ALWAYS_INLINE const unsigned char* plain_run_end(const unsigned char* p, const unsigned char* e) noexcept
+        -:  385: {
+    54399:  386:     constexpr int prefix_words = JSON_SCAN_NEON ? 4 : 1;
+    62999:  387:     for (int words = prefix_words; words > 0 && e - p >= 8; --words)
+        -:  388:     {
+    55771:  389:         const std::uint64_t special = swar_string_special(read_eight_bytes(p));
+    55771:  390:         if (special != 0)
+        -:  391:         {
+    47171:  392:             return p + (static_cast<std::size_t>(count_trailing_zeros(special)) / 8);
+        -:  393:         }
+     8600:  394:         p += 8;
+        -:  395:     }
+        -:  396:     // the vector loop only for 16 bytes or more: the serializer passes a
+        -:  397:     // string without its closing quote, so most of its runs end at e, and a
+        -:  398:     // call of the out-of-line NEON loop for a shorter rest made dump() up to
+        -:  399:     // 10% slower
+     7228:  400:     if (e - p >= 16)
+        -:  401:     {
+      316:  402:         p = vector_plain_run_long(p, e);
+      316:  403:         if (e - p >= 16)
+        -:  404:         {
+      229:  405:             return p; // the vector loop stopped at a special byte
+        -:  406:         }
+        -:  407:     }
+    13998:  408:     return p + find_string_special(p, static_cast<std::size_t>(e - p));
+        -:  409: }
+        -:  410: #endif
+        -:  411: 
+        -:  412: // Computation of the bulk run length: the number of leading bytes in
+        -:  413: // [data, data+n) that are ordinary ASCII or complete well-formed UTF-8
+        -:  414: // sequences, stopping before the first byte that needs individual handling (the
+        -:  415: // closing quote, an escape, a control character, or an ill-formed/truncated
+        -:  416: // sequence). ASCII is skipped 16 bytes at a time with SSE2 and 8 bytes at a
+        -:  417: // time otherwise; runs of non-ASCII text use the vector UTF-8 check where
+        -:  418: // available.
+        -:  419: JSON_HEDLEY_ALWAYS_INLINE std::size_t scalar_string_bulk_run(const unsigned char* data, std::size_t n) noexcept
+        -:  420: {
+    55144:  421:     const unsigned char* const e = data + n;
+    55144:  422:     const unsigned char* p = data;
+    55144:  423:     while (p != e)
+        -:  424:     {
+        -:  425: #if JSON_SCAN_VECTOR
+    54399:  426:         p = plain_run_end(p, e);
+        -:  427: #else
+        -:  428:         p += find_string_special(p, static_cast<std::size_t>(e - p));
+        -:  429: #endif
+    54399:  430:         if (p == e || *p < 0x80u)
+        -:  431:         {
+        -:  432:             break; // end of buffer, or a quote/escape/control byte
+        -:  433:         }
+        -:  434: #if JSON_SCAN_VECTOR_UTF8
+        -:  435: #if JSON_SCAN_SSSE3_DISPATCH
+        -:  436:         if (JSON_HEDLEY_LIKELY(cpu_has_ssse3()))
+        -:  437: #endif
+        -:  438:         {
+    45644:  439:             return static_cast<std::size_t>(scan_string_vector(p, e) - data);
+        -:  440:         }
+        -:  441: #endif
+        -:  442: #if !JSON_SCAN_VECTOR_UTF8 || JSON_SCAN_SSSE3_DISPATCH
+        -:  443:         // a run of multi-byte sequences (e.g. CJK text) is validated sequence
+        -:  444:         // by sequence without searching for the next special byte in between
+        -:  445:         do
+        -:  446:         {
+        -:  447:             const std::size_t seq = validate_one_utf8(p, static_cast<std::size_t>(e - p));
+        -:  448:             if (seq == 0)
+        -:  449:             {
+        -:  450:                 return static_cast<std::size_t>(p - data); // ill-formed or truncated: let the byte path diagnose it
+        -:  451:             }
+        -:  452:             p += seq;
+        -:  453:         }
+        -:  454:         while (p != e && *p >= 0x80u);
+        -:  455: #endif
+        -:  456:     }
+     9500:  457:     return static_cast<std::size_t>(p - data);
+        -:  458: }
+        -:  459: 
+        -:  460: #if defined(JSON_USE_SIMDUTF) && defined(JSON_HAS_CPP_17)
+        -:  461: // Index of the first quote/escape/control byte in [data, data+n) (non-ASCII
+        -:  462: // bytes are *not* stops here - the whole run is handed to simdutf), or n.
+        -:  463: inline std::size_t find_string_delimiter(const unsigned char* data, std::size_t n) noexcept
+        -:  464: {
+        -:  465:     constexpr std::uint64_t ones = 0x0101010101010101ull;
+        -:  466:     constexpr std::uint64_t high = 0x8080808080808080ull;
+        -:  467:     std::size_t i = 0;
+        -:  468:     for (; i + 8 <= n; i += 8)
+        -:  469:     {
+        -:  470:         const std::uint64_t v = read_eight_bytes(data + i);
+        -:  471:         const std::uint64_t q = v ^ 0x2222222222222222ull;
+        -:  472:         const std::uint64_t b = v ^ 0x5C5C5C5C5C5C5C5Cull;
+        -:  473:         const std::uint64_t hit = ((q - ones) & ~q & high)
+        -:  474:                                   | ((b - ones) & ~b & high)
+        -:  475:                                   | ((v - 0x2020202020202020ull) & ~v & high);
+        -:  476:         if (hit != 0)
+        -:  477:         {
+        -:  478:             // the lowest flagged byte is the first delimiter (see find_string_special())
+        -:  479:             return i + (static_cast<std::size_t>(count_trailing_zeros(hit)) / 8);
+        -:  480:         }
+        -:  481:     }
+        -:  482:     for (; i < n; ++i)
+        -:  483:     {
+        -:  484:         const unsigned char c = data[i];
+        -:  485:         if (c == '\"' || c == '\\' || c < 0x20u)
+        -:  486:         {
+        -:  487:             return i;
+        -:  488:         }
+        -:  489:     }
+        -:  490:     return n;
+        -:  491: }
+        -:  492: #endif
+        -:  493: 
+        -:  494: // Backend-dispatched bulk run length. With JSON_USE_SIMDUTF the run up to the
+        -:  495: // next delimiter is validated in one shot by simdutf; on the rare failure the
+        -:  496: // scalar helper recomputes the exact valid prefix so the byte path still
+        -:  497: // produces the precise diagnostic. Without it, the pure scalar path is used.
+        -:  498: JSON_HEDLEY_ALWAYS_INLINE std::size_t string_bulk_run(const unsigned char* data, std::size_t n) noexcept
+        -:  499: {
+        -:  500: #if defined(JSON_USE_SIMDUTF) && defined(JSON_HAS_CPP_17)
+        -:  501:     const std::size_t run = find_string_delimiter(data, n);
+        -:  502:     if (run != 0 && simdutf::validate_utf8(reinterpret_cast<const char*>(data), run))
+        -:  503:     {
+        -:  504:         return run;
+        -:  505:     }
+        -:  506: #endif
+        -:  507:     return scalar_string_bulk_run(data, n);
+        -:  508: }
+        -:  509: 
+        -:  510: #if JSON_SCAN_NEON && !(defined(JSON_USE_SIMDUTF) && defined(JSON_HAS_CPP_17))
+        -:  511: /// scalar_string_bulk_run() from @a start on, out of line (see
+        -:  512: /// lexer_string_bulk_run())
+    25001:  513: JSON_HEDLEY_NEVER_INLINE inline std::size_t string_bulk_run_from(const unsigned char* data, std::size_t start, std::size_t n) noexcept
+        -:  514: {
+    50002:  515:     return start + scalar_string_bulk_run(data + start, n - start);
+        -:  516: }
+        -:  517: #endif
+        -:  518: 
+        -:  519: // string_bulk_run() for the lexer. The run must be the longest one: the lexer
+        -:  520: // would only lose speed with a shorter run, but contiguous_parser rejects a
+        -:  521: // string whose run ends at a byte other than a quote or a backslash, so a
+        -:  522: // shorter run would reject valid input there. With NEON, only the first four words are
+        -:  523: // checked inline (most keys and short values end there), and longer runs and
+        -:  524: // non-ASCII text continue out of line. The lexer's scan function runs once per
+        -:  525: // token, and the vector code inlined into it needs more registers, which every
+        -:  526: // token pays for: 5% of json::accept() on jeopardy.json with Apple Clang on
+        -:  527: // Apple M1, even though no string of that file reaches the vector code. The
+        -:  528: // serializer keeps string_bulk_run() inline, which is faster there.
+        -:  529: JSON_HEDLEY_ALWAYS_INLINE std::size_t lexer_string_bulk_run(const unsigned char* data, std::size_t n) noexcept
+        -:  530: {
+        -:  531: #if JSON_SCAN_NEON && !(defined(JSON_USE_SIMDUTF) && defined(JSON_HAS_CPP_17))
+    30151:  532:     std::size_t i = 0;
+    38510:  533:     for (int words = 4; words > 0 && n - i >= 8; --words)
+        -:  534:     {
+    69008:  535:         const std::uint64_t special = swar_string_special(read_eight_bytes(data + i));
+    34504:  536:         if (special != 0)
+        -:  537:         {
+    26145:  538:             const std::size_t pos = i + (static_cast<std::size_t>(count_trailing_zeros(special)) / 8);
+    26145:  539:             return data[pos] < 0x80u ? pos : string_bulk_run_from(data, pos, n);
+        -:  540:         }
+     8359:  541:         i += 8;
+        -:  542:     }
+     4006:  543:     return string_bulk_run_from(data, i, n);
+        -:  544: #else
+        -:  545:     return string_bulk_run(data, n);
+        -:  546: #endif
+        -:  547: }
+        -:  548: 
+        -:  549: // Decode the 4 hex digits at [data, data+4) - the digits following a `\u`
+        -:  550: // escape - into a codepoint 0x0000..0xFFFF via one table lookup per byte
+        -:  551: // (after yyjson's read_hex_u16), or return -1 if any of the 4 bytes is not a
+        -:  552: // hex digit ('0'..'9', 'A'..'F', 'a'..'f'). The caller must already have
+        -:  553: // checked that 4 bytes are available; used by lexer::get_codepoint()'s
+        -:  554: // contiguous fast path. On -1 it falls back to the byte-at-a-time loop, which
+        -:  555: // stops at the first invalid digit, so the reported error and position are
+        -:  556: // unaffected by this fast path.
+       76:  557: inline int hex_codepoint(const unsigned char* data) noexcept
+        -:  558: {
+        -:  559:     static const std::array<std::uint8_t, 256> hex_digit_table = // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+        -:  560:     {
+        -:  561:         {
+        -:  562:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 00..0F
+        -:  563:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 10..1F
+        -:  564:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 20..2F
+        -:  565:             0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 30..3F ('0'..'9')
+        -:  566:             0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 40..4F ('A'..'F')
+        -:  567:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 50..5F
+        -:  568:             0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 60..6F ('a'..'f')
+        -:  569:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 70..7F
+        -:  570:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 80..8F
+        -:  571:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 90..9F
+        -:  572:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // A0..AF
+        -:  573:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // B0..BF
+        -:  574:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // C0..CF
+        -:  575:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // D0..DF
+        -:  576:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // E0..EF
+        -:  577:             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF  // F0..FF
+        -:  578:         }
+        -:  579:     };
+        -:  580: 
+       76:  581:     const std::uint8_t d0 = hex_digit_table[data[0]];
+       76:  582:     const std::uint8_t d1 = hex_digit_table[data[1]];
+       76:  583:     const std::uint8_t d2 = hex_digit_table[data[2]];
+       76:  584:     const std::uint8_t d3 = hex_digit_table[data[3]];
+        -:  585:     // every valid digit is <= 0xF; the combined OR only exceeds it if at
+        -:  586:     // least one of the four bytes was not a hex digit (looked up as 0xFF)
+       76:  587:     if ((d0 | d1 | d2 | d3) > 0x0F)
+        -:  588:     {
+       63:  589:         return -1;
+        -:  590:     }
+       13:  591:     return (d0 << 12) | (d1 << 8) | (d2 << 4) | d3;
+        -:  592: }
+        -:  593: 
+        -:  594: }  // namespace detail
+        -:  595: NLOHMANN_JSON_NAMESPACE_END
+        -:  596: 
