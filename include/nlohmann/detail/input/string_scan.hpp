@@ -50,6 +50,14 @@ constexpr std::uint64_t swar_backslash = 0x5C5C5C5C5C5C5C5Cull; // '\\' (0x5C) i
 constexpr std::uint64_t swar_del = 0x7F7F7F7F7F7F7F7Full;       // DEL  (0x7F) in every byte
 constexpr std::uint64_t swar_space = 0x2020202020202020ull;     // ' '  (0x20) in every byte
 
+// index (0..7) of the first byte, in memory order, that a SWAR test flagged in
+// @a flags (which must be non-zero): the lowest flagged byte of the word read
+// by read_eight_bytes()
+JSON_HEDLEY_ALWAYS_INLINE std::size_t first_flagged_byte(std::uint64_t flags) noexcept
+{
+    return static_cast<std::size_t>(count_trailing_zeros(flags)) / 8;
+}
+
 // classify a single byte as needing individual string handling: the closing
 // quote, an escape, a control character, or a non-ASCII (UTF-8)
 // lead/continuation byte. Ordinary bytes (0x20..0x7F except '"' and '\\') are
@@ -86,7 +94,7 @@ JSON_HEDLEY_ALWAYS_INLINE std::size_t find_string_special(const unsigned char* d
         {
             // the lowest flagged byte is the first special one: the borrows of
             // the subtractions can only flag bytes above a true hit
-            return i + (static_cast<std::size_t>(count_trailing_zeros(special)) / 8);
+            return i + first_flagged_byte(special);
         }
     }
     for (; i < n; ++i)
@@ -112,7 +120,7 @@ JSON_HEDLEY_ALWAYS_INLINE std::size_t find_zero_byte(const unsigned char* data, 
         {
             // the lowest flagged byte is the first zero byte (see
             // find_string_special())
-            return i + (static_cast<std::size_t>(count_trailing_zeros(zero)) / 8);
+            return i + first_flagged_byte(zero);
         }
     }
     for (; i < n; ++i)
@@ -158,7 +166,7 @@ inline std::size_t find_ascii_copyable_run(const unsigned char* data, std::size_
         {
             // the lowest flagged byte is the first one to stop at (see
             // find_string_special())
-            return i + (static_cast<std::size_t>(count_trailing_zeros(stop)) / 8);
+            return i + first_flagged_byte(stop);
         }
     }
     for (; i < n; ++i)
@@ -411,7 +419,7 @@ JSON_HEDLEY_ALWAYS_INLINE const unsigned char* plain_run_end(const unsigned char
         const std::uint64_t special = swar_string_special(read_eight_bytes(p));
         if (special != 0)
         {
-            return p + (static_cast<std::size_t>(count_trailing_zeros(special)) / 8);
+            return p + first_flagged_byte(special);
         }
         p += 8;
     }
@@ -497,7 +505,7 @@ inline std::size_t find_string_delimiter(const unsigned char* data, std::size_t 
         if (hit != 0)
         {
             // the lowest flagged byte is the first delimiter (see find_string_special())
-            return i + (static_cast<std::size_t>(count_trailing_zeros(hit)) / 8);
+            return i + first_flagged_byte(hit);
         }
     }
     for (; i < n; ++i)
@@ -556,7 +564,7 @@ JSON_HEDLEY_ALWAYS_INLINE std::size_t lexer_string_bulk_run(const unsigned char*
         const std::uint64_t special = swar_string_special(read_eight_bytes(data + i));
         if (special != 0)
         {
-            const std::size_t pos = i + (static_cast<std::size_t>(count_trailing_zeros(special)) / 8);
+            const std::size_t pos = i + first_flagged_byte(special);
             return data[pos] < 0x80u ? pos : string_bulk_run_from(data, pos, n);
         }
         i += 8;
